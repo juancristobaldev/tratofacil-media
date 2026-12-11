@@ -24,7 +24,10 @@ WORKDIR /app
 COPY package*.json ./
 RUN npm ci --omit=dev
 
+ENV NODE_ENV=production
+
 COPY --from=builder /app/dist ./dist
+RUN node -e "const fs = require('node:fs'); require('@nestjs/core'); if (!fs.existsSync('dist/main.js')) process.exit(1); if (fs.existsSync('node_modules/typescript') || fs.existsSync('node_modules/jest')) process.exit(1)"
 
 EXPOSE 3002
 

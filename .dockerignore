@@ -1,0 +1,15 @@
+.git
+**/node_modules
+.env*
+**/.env*
+dist
+.next
+.next-*
+coverage
+evidence
+test-results
+playwright-report
+backups
+**/*.bak
+**/*.log
+*.tsbuildinfo

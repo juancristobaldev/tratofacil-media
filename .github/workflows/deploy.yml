@@ -1,6 +1,7 @@
 name: Deploy Cloudflare Images (Pre-built Build)
 
 on:
+  pull_request:
   push:
     branches:
       - main
@@ -8,18 +9,55 @@ on:
 
 permissions:
   contents: read
-  packages: write
+
+concurrency:
+  group: media-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
+  quality:
+    name: Typecheck and Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Workflow regression tests
+        run: node --test .github/tests/workflows.test.cjs
+      - name: TypeScript typecheck
+        run: npm run typecheck
+      - name: Unit tests
+        run: npm test -- --runInBand --no-cache
+
   build-and-push:
     name: Build & Push Docker Image
+    needs: quality
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging')
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
     outputs:
+      digest: ${{ steps.build.outputs.digest }}
       tag: ${{ steps.vars.outputs.tag }}
       owner: ${{ steps.vars.outputs.owner }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Set Image Tag
         id: vars
@@ -42,6 +80,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and Push Image
+        id: build
         uses: docker/build-push-action@v5
         with:
           context: .
@@ -54,30 +93,71 @@ jobs:
   deploy-vps:
     name: Deploy to VPS
     needs: build-and-push
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging')
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
     steps:
+      - name: Require reviewed VPS image promotion opt-in and host pin
+        env:
+          DEPLOY_ENABLED: ${{ vars.VPS_IMAGE_DEPLOY_ENABLED }}
+          HOST_FINGERPRINT: ${{ secrets.VPS_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          [[ "$DEPLOY_ENABLED" == true ]] || { echo 'Image promotion is disabled pending runtime/rollback review.' >&2; exit 1; }
+          [[ "$HOST_FINGERPRINT" =~ ^SHA256:[A-Za-z0-9+/]{43}$ ]] || exit 1
       - name: Execute Remote SSH Deploy
         uses: appleboy/ssh-action@v1.0.3
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ github.token }}
         with:
           host: ${{ secrets.VPS_HOST }}
           username: ${{ secrets.VPS_USER }}
           key: ${{ secrets.VPS_SSH_KEY }}
+          fingerprint: ${{ secrets.VPS_HOST_FINGERPRINT }}
+          envs: GHCR_USER,GHCR_TOKEN
           script: |
             set -euo pipefail
+            exec 9>/var/lock/server-deploy.lock
+            flock -w 600 9
+            registry_auth=$(mktemp -d)
+            trap 'rm -f "$registry_auth/config.json"; rmdir "$registry_auth"' EXIT
+            export DOCKER_CONFIG="$registry_auth"
+            printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GHCR_USER" --password-stdin >/dev/null
+            unset GHCR_TOKEN
             TAG="${{ needs.build-and-push.outputs.tag }}"
+            IMAGE="ghcr.io/${{ needs.build-and-push.outputs.owner }}/tratofacil-cloudflare-images@${{ needs.build-and-push.outputs.digest }}"
+            [[ "$IMAGE" =~ @sha256:[0-9a-f]{64}$ ]]
+            cd /root/tratofacil
+            PROJECT=tratofacil
+            FILE=docker-compose.yml
+            if [ "$TAG" != latest ]; then
+              PROJECT=tratofacil-staging
+              FILE=docker-compose.staging.yml
+            fi
+            mkdir -p .deploy-images
+            OVERRIDE=".deploy-images/$PROJECT-cloudflare-images.yml"
+            CANDIDATE="$OVERRIDE.${{ github.run_id }}-${{ github.run_attempt }}"
+            printf 'services:\n  cloudflare-images:\n    image: %s\n' "$IMAGE" > "$CANDIDATE"
+            compose() { docker compose -p "$PROJECT" -f "$FILE" -f "$CANDIDATE" "$@"; }
+            compose pull cloudflare-images
+            # Retain the actual previous artifact even after mutable registry tags move.
+            CURRENT=$(docker compose -p "$PROJECT" -f "$FILE" ps -aq cloudflare-images)
+            if [ -n "$CURRENT" ]; then
+              PREVIOUS=$(docker inspect --format '{{.Image}}' "$CURRENT")
+              docker image tag "$PREVIOUS" "tratofacil-rollback/$PROJECT-cloudflare-images:previous"
+            fi
+            if [ "$TAG" = latest ] || docker compose -p "$PROJECT" -f "$FILE" ps -q cloudflare-images | grep -q .; then
+              compose up -d --no-deps --no-build --pull never cloudflare-images
+            fi
+            mv "$CANDIDATE" "$OVERRIDE"
+            # No global prune: retained images and other projects must remain untouched.
             
             if [ "$TAG" = "latest" ]; then
               echo "🚀 Desplegando Media en PRODUCCIÓN..."
-              cd /root/tratofacil
-              docker compose -p tratofacil -f docker-compose.yml pull cloudflare-images
-              docker compose -p tratofacil -f docker-compose.yml up -d --no-deps cloudflare-images
-              docker image prune -f
             else
               echo "🧪 Desplegando Media en STAGING..."
-              cd /root/tratofacil
-              docker compose -p tratofacil-staging -f docker-compose.staging.yml pull cloudflare-images
-              if docker compose -p tratofacil-staging -f docker-compose.staging.yml ps -q cloudflare-images | grep -q .; then
-                docker compose -p tratofacil-staging -f docker-compose.staging.yml up -d --no-deps cloudflare-images
-              fi
-              docker image prune -f
             fi
