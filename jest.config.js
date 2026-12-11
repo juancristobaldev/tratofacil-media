@@ -4,10 +4,10 @@ module.exports = {
   testRegex: '.*\\.spec\\.ts$',
   transform: {
     '^.+\\.(t|j)s$': [
-      '../tratofacil-api/node_modules/ts-jest',
+      'ts-jest',
       {
         tsconfig: {
-          types: ['../tratofacil-api/node_modules/@types/jest', 'node'],
+          types: ['jest', 'node'],
         },
       },
     ],
